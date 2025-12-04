@@ -103,8 +103,45 @@ export class AsosScraperService extends BaseSearchSource implements ISearchSourc
     }
 
     try {
+      // CRITICAL: Log what we received IMMEDIATELY
+      this.logger.log(
+        `[ASOS] Received query at entry:`,
+        JSON.stringify({
+          terms: query.terms,
+          category: query.category,
+          itemType: query.itemType,
+        })
+      );
+
+      // CRITICAL: Create query copy BEFORE building params
+      // DO NOT pass original query - it might mutate it
+      const immutableQuery: SearchQuery = {
+        terms: String(query.terms || ''),
+        category: String(query.category || ''),
+        itemType: String(query.itemType || ''),
+        gender: query.gender,
+        occasion: query.occasion,
+        style: query.style,
+        limit: query.limit,
+        offset: query.offset,
+        minPrice: query.minPrice,
+        maxPrice: query.maxPrice,
+      };
+
+      // Freeze to detect mutations
+      Object.freeze(immutableQuery);
+
+      this.logger.log(
+        `[ASOS] After creating immutable copy:`,
+        JSON.stringify({
+          terms: immutableQuery.terms,
+          category: immutableQuery.category,
+          itemType: immutableQuery.itemType,
+        })
+      );
+
       // Build search params matching Python version
-      const params = this.buildSearchParams(query);
+      const params = this.buildSearchParams(immutableQuery);
 
       this.logger.debug(`ASOS search params: ${JSON.stringify(params)}`);
 
@@ -118,7 +155,7 @@ export class AsosScraperService extends BaseSearchSource implements ISearchSourc
       this.consecutive403Errors = 0;
 
       // Parse and normalize results
-      const products = this.parseResults(response.data, query);
+      const products = this.parseResults(response.data, immutableQuery);
 
       // Track success
       const latency = Date.now() - startTime;

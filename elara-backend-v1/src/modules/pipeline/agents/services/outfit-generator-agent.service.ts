@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { GeminiService } from '../../infrastructure/llm/gemini.service';
 import { SearchOrchestratorService } from '../../search/search-orchestrator.service';
-import { buildSearchQuery } from '../../search/dto/search-query.dto';
+import { buildSearchQuery, SearchQuery } from '../../search/dto/search-query.dto';
 import { Product } from '../../search/dto/product.dto';
 import { AgentResponse, ResponseType } from '../dto/chat-message.dto';
 import { RoutingDecision } from './intent-router.service';
@@ -69,24 +69,20 @@ export class OutfitGeneratorAgentService {
     userContext?: any,
   ): Promise<AgentResponse> {
     const startTime = Date.now();
+    this.logger.log(
+      `Starting outfit generation for: "${message}" with ${routing.filters.length} filters`,
+    );
 
     try {
-      this.logger.log(`Generating outfit recommendations for: "${message}"`);
-
-      // Determine gender for item count requirements
-      const gender = userContext?.gender?.toLowerCase() || 'men';
-      const minItems = gender === 'women' ? this.MIN_ITEMS_WOMEN : this.MIN_ITEMS_MEN;
-
-      // Step 1: Search for products in each slot (including accessories)
-      const slotProducts = await this.searchProductsBySlot(
-        message,
-        routing.filters,
-        userContext,
-      );
-
-      // Check if we have enough products (at least 1 per critical slot)
-      const criticalSlots = ['top', 'bottom', 'shoes'];
-      const missingSlots = criticalSlots.filter(slot => {
+      // Determine user gender and minimum items
+      const gender = userContext?.profile?.gender?.toLowerCase() === 'male' ? 'men' : 'women';
+      const minItems = gender === 'men' ? this.MIN_ITEMS_MEN : this.MIN_ITEMS_WOMEN;
+      this.logger.log(`Gender: ${gender}, Min items: ${minItems}`);
+      // Step 1: Search for products in each slot
+      const slotProducts = await this.searchProductsBySlot(message, routing.filters, userContext);
+      this.logger.log(`Slot products: ${JSON.stringify(slotProducts)}`);
+      // Check if we have products in each required slot
+      const missingSlots = this.CLOTHING_SLOTS.filter((slot) => { 
         const products = slotProducts.get(slot);
         return !products || products.length === 0;
       });
@@ -293,28 +289,25 @@ export class OutfitGeneratorAgentService {
     // Determine which slots to search based on query
     const slotsToSearch = this.determineSlotsToSearch(query, filters);
 
-    this.logger.debug(`Searching slots: ${slotsToSearch.join(', ')}`);
+    this.logger.debug(`Searching slots sequentially: ${slotsToSearch.join(', ')}`);
 
-    // Search each slot in parallel with SLOT-SPECIFIC search terms
-    const searchPromises = slotsToSearch.map(async (slot) => {
+    // CRITICAL: Search slots SEQUENTIALLY (one at a time) instead of in parallel
+    // This prevents query object mutation issues when multiple searches run simultaneously
+    // Order: top → bottom → shoes → outerwear → accessories
+    for (const slot of slotsToSearch) {
       try {
-        // Build slot-specific search terms (not the original query!)
         const slotSearchTerms = this.buildSlotSearchTerms(slot, filters, userContext);
 
         this.logger.log(`[SLOT SEARCH] Slot: "${slot}" | Search terms: "${slotSearchTerms}"`);
 
-        // CRITICAL: Create COMPLETELY NEW search query using ONLY slot terms
-        // Do NOT use the original user query as it contaminates results
+        // CRITICAL: Create query with COMPLETELY NEW STRINGS (force memory allocation)
+        // Use string concatenation to force new string objects
+        const isolatedTerms = '' + slotSearchTerms + '';
+        const isolatedSlot = '' + slot + '';
+        
         const slotQuery = buildSearchQuery(
-          slotSearchTerms, // This becomes the ONLY search term
+          isolatedTerms,
           {
-            // Minimal filters - let slot terms do the work
-            itemType: slot,
-            // Ensure sources like Oxylabs can apply category filters
-            // to avoid cross-slot contamination (e.g., tops in shoes)
-            // Category should mirror the slot name
-            // This is used by Oxylabs tbs cat filtering.
-            // Note: buildSearchQuery ignores unknown keys, so we set below after creation too.
             gender: userContext?.profile?.gender || filters.gender,
             priceRange: {
               min: filters.minPrice,
@@ -323,30 +316,72 @@ export class OutfitGeneratorAgentService {
           },
           userContext,
         );
+        
+        // Set fields using forced string allocation
+        slotQuery.itemType = isolatedSlot;
+        slotQuery.category = isolatedSlot;
+        slotQuery.limit = 15;
+        slotQuery.timestamp = new Date(Date.now() + Math.random()); // Unique timestamp
 
-        // Reinforce slot category for sources that rely on `category`
-        // (e.g., Oxylabs Google Shopping).
-        // buildSearchQuery does not set category from filters, so assign explicitly.
-        slotQuery.category = slot;
-        slotQuery.limit = 15; // Get 15 per slot
+        // Verify terms
+        if (slotQuery.terms !== slotSearchTerms) {
+          this.logger.error(`[SLOT SEARCH] ⚠️ Terms mismatch for slot "${slot}" | Expected: "${slotSearchTerms}" | Got: "${slotQuery.terms}"`);
+          slotQuery.terms = slotSearchTerms;
+        }
 
-        this.logger.log(`[SLOT SEARCH] Executing search for slot "${slot}" with query:`, JSON.stringify({
-          terms: slotQuery.terms,
-          itemType: slotQuery.itemType,
-          category: slotQuery.category,
-        }));
+        this.logger.log(
+          `[SLOT SEARCH] Executing search for slot "${slot}" with query:`,
+          JSON.stringify({
+            terms: slotQuery.terms,
+            itemType: slotQuery.itemType,
+            category: slotQuery.category,
+          })
+        );
 
+        // CRITICAL: Create COMPLETELY ISOLATED query with NO shared references
+        // Use a function scope to ensure isolation
+        const createIsolatedQuery = (source: SearchQuery): SearchQuery => {
+          // Create NEW strings by concatenation (forces new memory allocation)
+          return {
+            terms: (' ' + source.terms).trim(),
+            category: (' ' + source.category).trim(),
+            itemType: (' ' + source.itemType).trim(),
+            gender: source.gender,
+            occasion: source.occasion,
+            style: source.style ? (' ' + source.style).trim() : undefined,
+            limit: Number(source.limit),
+            offset: Number(source.offset || 0),
+            timestamp: new Date(Date.now()),
+            minPrice: source.minPrice,
+            maxPrice: source.maxPrice,
+          };
+        };
+
+        const isolatedQuery = createIsolatedQuery(slotQuery);
+        
+        // Log the isolated query
+        this.logger.log(
+          `[SLOT SEARCH] Created isolated query for orchestrator:`,
+          JSON.stringify({
+            terms: isolatedQuery.terms,
+            category: isolatedQuery.category,
+            itemType: isolatedQuery.itemType,
+          })
+        );
+
+        // CRITICAL: Wait for ALL async operations to complete before next slot
         const results = await this.searchOrchestrator.search(
-          slotQuery,
+          isolatedQuery,
           userContext,
         );
 
+        // CRITICAL: Add delay to ensure previous search's async callbacks have finished
+        await new Promise(resolve => setTimeout(resolve, 100));
+
         if (results.products.length > 0) {
-          // Log sample product titles to verify they match the slot
           const sampleTitles = results.products.slice(0, 3).map(p => p.title).join('" | "');
           this.logger.log(`[SLOT SEARCH] Slot "${slot}": found ${results.products.length} products. Samples: "${sampleTitles}"`);
 
-          // Validate that products actually match the slot category
           const validatedProducts = this.validateSlotProducts(slot, results.products);
           slotProducts.set(slot, validatedProducts);
 
@@ -361,11 +396,10 @@ export class OutfitGeneratorAgentService {
           `[SLOT SEARCH] Failed to search slot ${slot}: ${(error as Error).message}`,
         );
       }
-    });
-
-    await Promise.allSettled(searchPromises);
+    }
 
     return slotProducts;
+    
   }
 
   /**
@@ -853,16 +887,8 @@ export class OutfitGeneratorAgentService {
   /**
    * Validate that products actually match the slot they were searched for
    * Filters out mismatched products based on title keyword matching
-   * TEMPORARILY DISABLED: Allowing all products to pass for debugging
    */
   private validateSlotProducts(slot: string, products: Product[]): Product[] {
-    // TEMPORARY: Skip validation to allow outfit generation
-    // This helps us debug why search is returning wrong products
-    this.logger.log(`[VALIDATION] Slot "${slot}": VALIDATION DISABLED - accepting all ${products.length} products for debugging`);
-    return products;
-
-    // Original validation code below (commented out for debugging)
-    /*
     const slotKeywords: Record<string, { include: string[]; exclude: string[] }> = {
       top: {
         include: ['top', 'blouse', 'shirt', 'tee', 't-shirt', 'tank', 'cami', 'sweater', 'cardigan', 'tunic', 'pullover'],
@@ -885,7 +911,7 @@ export class OutfitGeneratorAgentService {
         exclude: ['pant', 'jean', 'skirt', 'shoe', 'boot'],  // More lenient - allow tops that can be layered
       },
       accessories: {
-        include: ['bag', 'purse', 'handbag', 'clutch', 'tote', 'backpack', 'satchel', 'crossbody', 'wallet', 'pouch'],
+        include: ['bag', 'purse', 'handbag', 'clutch', 'tote', 'backpack', 'satchel', 'crossbody', 'wallet', 'pouch', 'belt', 'scarf'],
         exclude: ['top', 'blouse', 'shirt', 'pant', 'jean', 'skirt', 'shoe', 'boot', 'jacket'],
       },
       jewelry: {
@@ -907,7 +933,21 @@ export class OutfitGeneratorAgentService {
 
     const validatedProducts = products.filter(product => {
       const titleLower = (product.title || '').toLowerCase();
+      const productCategory = (product.category || '').toLowerCase();
 
+      // CRITICAL: First check if product's category field matches the slot
+      // This is the most reliable indicator since we set it during search
+      if (productCategory && productCategory === slot.toLowerCase()) {
+        // Category matches, but still check for excluded keywords in title
+        const hasExcludedKeyword = slotConfig.exclude.some(keyword =>
+          titleLower.includes(keyword.toLowerCase())
+        );
+        if (!hasExcludedKeyword) {
+          return true; // Category matches and no excluded keywords
+        }
+      }
+
+      // If category doesn't match or product has excluded keywords, validate by title
       // Check if title contains any excluded keywords
       const hasExcludedKeyword = slotConfig.exclude.some(keyword =>
         titleLower.includes(keyword.toLowerCase())
@@ -933,7 +973,6 @@ export class OutfitGeneratorAgentService {
 
     this.logger.log(`[VALIDATION] Slot "${slot}": ${validatedProducts.length}/${products.length} products passed validation`);
     return validatedProducts;
-    */
   }
 
   /**

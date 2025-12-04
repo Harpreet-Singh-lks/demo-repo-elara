@@ -5,8 +5,7 @@
   "compilerOptions": {
     "deleteOutDir": true,
     "watchAssets": false,
-    "assets": [],
-    "watchAssets": false
+    "assets": []
   },
   "exclude": ["elara-sample-v1/**/*", "node_modules/**/*"]
 }

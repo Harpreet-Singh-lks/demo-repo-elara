@@ -104,10 +104,48 @@ export class SearchApiService extends BaseSearchSource implements ISearchSource 
     const startTime = Date.now();
 
     try {
+      // CRITICAL: Log what we received IMMEDIATELY
+      this.logger.log(
+        `[SEARCHAPI] Received query at entry:`,
+        JSON.stringify({
+          terms: query.terms,
+          category: query.category,
+          itemType: query.itemType,
+        })
+      );
+
+      // CRITICAL: Create query copy BEFORE calling QueryBuilder
+      // DO NOT pass original query to QueryBuilder - it might mutate it
+      const immutableQuery: SearchQuery = {
+        terms: String(query.terms || ''),
+        category: String(query.category || ''),
+        itemType: String(query.itemType || ''),
+        gender: query.gender,
+        occasion: query.occasion,
+        style: query.style,
+        limit: query.limit,
+        offset: query.offset,
+        minPrice: query.minPrice,
+        maxPrice: query.maxPrice,
+      };
+
+      // Freeze to detect mutations
+      Object.freeze(immutableQuery);
+
       // Build search query
       const searchTerms = this.queryBuilder.buildSearchApiQuery
-        ? this.queryBuilder.buildSearchApiQuery(query)
-        : query.terms;
+        ? this.queryBuilder.buildSearchApiQuery(immutableQuery)
+        : immutableQuery.terms;
+
+      this.logger.log(
+        `[SEARCHAPI] After QueryBuilder:`,
+        JSON.stringify({
+          terms: immutableQuery.terms,
+          category: immutableQuery.category,
+          itemType: immutableQuery.itemType,
+          searchTerms: searchTerms,
+        })
+      );
 
       // Build request params
       const params: Record<string, any> = {
@@ -115,13 +153,13 @@ export class SearchApiService extends BaseSearchSource implements ISearchSource 
         q: searchTerms,
         gl: 'us', // Country: United States
         hl: 'en', // Language: English
-        num: Math.min(query.limit || 50, 100), // Max 100 per request
+        num: Math.min(immutableQuery.limit || 50, 100), // Max 100 per request
       };
 
       // Add price filters if specified
-      if (query.minPrice || query.maxPrice) {
-        const min = query.minPrice || 0;
-        const max = query.maxPrice || 10000;
+      if (immutableQuery.minPrice || immutableQuery.maxPrice) {
+        const min = immutableQuery.minPrice || 0;
+        const max = immutableQuery.maxPrice || 10000;
         params.tbs = `mr:1,price:1,ppr_min:${min},ppr_max:${max}`;
       }
 
@@ -131,7 +169,7 @@ export class SearchApiService extends BaseSearchSource implements ISearchSource 
       );
 
       // Parse and normalize results
-      const products = this.parseResults(response.data, query);
+      const products = this.parseResults(response.data, immutableQuery);
 
       // Track success
       const latency = Date.now() - startTime;

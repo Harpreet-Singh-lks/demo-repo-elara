@@ -63,28 +63,42 @@ export class SearchOrchestratorService {
   ): Promise<SearchResult> {
     const startTime = Date.now();
 
+    // CRITICAL: Create a DEEP defensive copy of the query IMMEDIATELY to prevent mutation
+    // Use JSON.parse/stringify for a true deep copy to prevent any reference sharing
+    // This ensures that even if the query object is shared across parallel searches,
+    // each search gets its own completely isolated copy
+    const queryCopy: SearchQuery = JSON.parse(JSON.stringify(query));
+    
+    // Ensure strings are properly copied (not just references)
+    if (query.terms) queryCopy.terms = String(query.terms);
+    if (query.category) queryCopy.category = String(query.category);
+    if (query.itemType) queryCopy.itemType = String(query.itemType);
+    if (query.gender) queryCopy.gender = query.gender;
+    if (query.occasion) queryCopy.occasion = query.occasion;
+    if (query.style) queryCopy.style = String(query.style);
+
     // TESTING: Bypass cache to get fresh results every time
     const BYPASS_CACHE = true; // Set to false to re-enable caching
 
     try {
       // Step 1: Check cache first (BYPASSED FOR TESTING)
       if (!BYPASS_CACHE) {
-        const cached = await this.searchCache.getCachedResults(query);
+        const cached = await this.searchCache.getCachedResults(queryCopy);
         if (cached) {
-          this.logger.log(`Cache hit for query: "${query.terms}"`);
+          this.logger.log(`Cache hit for query: "${queryCopy.terms}"`);
           return {
-            products: cached.results.slice(0, query.limit || 50),
+            products: cached.results.slice(0, queryCopy.limit || 50),
             totalFound: cached.results.length,
             page: 1,
-            perPage: query.limit || 50,
+            perPage: queryCopy.limit || 50,
             sources: cached.sources.map((s) => s as SearchSource),
             timing: {
               total: Date.now() - startTime,
               bySource: { cache: 0 },
             },
             metadata: {
-              query: query.terms,
-              filters: query,
+              query: queryCopy.terms,
+              filters: queryCopy,
               cacheHit: true,
             },
           };
@@ -93,21 +107,21 @@ export class SearchOrchestratorService {
         this.logger.warn(`⚠️ CACHE BYPASSED FOR TESTING - Fresh search every time`);
       }
 
-      // Step 2: Execute parallel search across sources
-      const products = await this.parallelSearch(query);
+      // Step 2: Execute parallel search across sources (use queryCopy)
+      const products = await this.parallelSearch(queryCopy);
 
       if (products.length === 0) {
-        this.logger.warn(`No products found for query: "${query.terms}"`);
+        this.logger.warn(`No products found for query: "${queryCopy.terms}"`);
       }
 
       // Step 3: Apply all filters in correct order (matches Python pipeline)
       // Order: Gender → Price → URL Type → Quality/Availability → Dedup
-      const filtered = this.ranker.applyAllFilters(products, query);
+      const filtered = this.ranker.applyAllFilters(products, queryCopy);
 
       // Step 4: Rank products
       const ranked = await this.ranker.rankProducts(
         filtered,
-        query,
+        queryCopy,
         userContext,
       );
 
@@ -115,13 +129,13 @@ export class SearchOrchestratorService {
       const diversified = this.ranker.diversifyResults(ranked);
 
       // Step 6: Limit to requested amount
-      const limited = diversified.slice(0, query.limit || 50);
+      const limited = diversified.slice(0, queryCopy.limit || 50);
 
       // Step 7: Cache results
       const sourcesUsed = [
         ...new Set(products.map((p) => p.source)),
       ] as string[];
-      await this.searchCache.cacheResults(query, limited, sourcesUsed);
+      await this.searchCache.cacheResults(queryCopy, limited, sourcesUsed);
 
       // Step 8: Persist products to database (async, non-blocking)
       this.persistProducts(limited);
@@ -131,16 +145,16 @@ export class SearchOrchestratorService {
       const result: SearchResult = {
         products: limited,
         totalFound: diversified.length,
-        page: Math.floor((query.offset || 0) / (query.limit || 50)) + 1,
-        perPage: query.limit || 50,
+        page: Math.floor((queryCopy.offset || 0) / (queryCopy.limit || 50)) + 1,
+        perPage: queryCopy.limit || 50,
         sources: sourcesUsed as SearchSource[],
         timing: {
           total: totalTime,
           bySource: this.calculateSourceTimings(products),
         },
         metadata: {
-          query: query.terms,
-          filters: query,
+          query: queryCopy.terms,
+          filters: queryCopy,
           cacheHit: false,
         },
       };
@@ -218,7 +232,8 @@ export class SearchOrchestratorService {
   }
 
   /**
-   * Execute search across multiple sources in parallel
+   * Execute search across multiple sources sequentially
+   * CRITICAL: Sequential execution prevents race conditions and query mutation issues
    */
   private async executeSearchSources(
     sources: ISearchSource[],
@@ -226,28 +241,54 @@ export class SearchOrchestratorService {
   ): Promise<Product[]> {
     if (sources.length === 0) return [];
 
-    // Execute all sources in parallel
-    const promises = sources.map((source) =>
-      this.searchWithCircuitBreaker(source, query),
-    );
+    const allProducts: Product[] = [];
 
-    // Wait for all to complete (don't fail if one fails)
-    const results = await Promise.allSettled(promises);
+    // Execute sequentially to avoid any race conditions
+    for (const source of sources) {
+      try {
+        // Create fresh query for each source
+        const queryCopy: SearchQuery = {
+          terms: String(query.terms || ''),
+          category: query.category ? String(query.category) : undefined,
+          itemType: query.itemType ? String(query.itemType) : undefined,
+          gender: query.gender,
+          occasion: query.occasion ? String(query.occasion) : undefined,
+          style: query.style ? String(query.style) : undefined,
+          color: query.color ? [...query.color] : undefined,
+          size: query.size ? [...query.size] : undefined,
+          fit: query.fit ? String(query.fit) : undefined,
+          brands: query.brands ? [...query.brands] : undefined,
+          minPrice: query.minPrice,
+          maxPrice: query.maxPrice,
+          material: query.material ? [...query.material] : undefined,
+          pattern: query.pattern ? String(query.pattern) : undefined,
+          sustainable: query.sustainable,
+          limit: query.limit,
+          offset: query.offset,
+          userId: query.userId ? String(query.userId) : undefined,
+          sessionId: query.sessionId ? String(query.sessionId) : undefined,
+          timestamp: new Date(),
+        };
 
-    // Flatten successful results
-    const products: Product[] = [];
-    for (let i = 0; i < results.length; i++) {
-      const result = results[i];
-      if (result.status === 'fulfilled') {
-        products.push(...result.value);
-      } else {
+        this.logger.debug(
+          `[ORCHESTRATOR] Sequential search for ${source.name}:`,
+          JSON.stringify({ 
+            terms: queryCopy.terms, 
+            category: queryCopy.category,
+            itemType: queryCopy.itemType,
+          })
+        );
+
+        const products = await this.searchWithCircuitBreaker(source, queryCopy);
+        allProducts.push(...products);
+      } catch (error) {
         this.logger.warn(
-          `Source ${sources[i].name} failed: ${result.reason.message}`,
+          `Source ${source.name} failed: ${(error as Error).message}`,
         );
       }
     }
 
-    return products;
+    return allProducts;
   }
 
   /**
@@ -265,11 +306,133 @@ export class SearchOrchestratorService {
 
     this.logger.debug(`Searching ${source.name} with ${timeout}ms timeout`);
 
+    // CRITICAL: Log the query we received
+    this.logger.debug(`[ORCHESTRATOR] searchWithCircuitBreaker received query for ${source.name}:`, JSON.stringify({
+      terms: query.terms,
+      category: query.category,
+      itemType: query.itemType,
+    }));
+
+    // CRITICAL: Create a DEEP copy of the query BEFORE creating the closure
+    // This prevents the closure from capturing a reference to a mutable query object
+    // The closure will capture the copied query, ensuring it doesn't see mutations
+    // Use manual copying instead of JSON.parse/stringify to handle Date objects correctly
+    const queryForClosure: SearchQuery = {
+      terms: String(query.terms || ''),
+      category: query.category ? String(query.category) : undefined,
+      itemType: query.itemType ? String(query.itemType) : undefined,
+      gender: query.gender,
+      occasion: query.occasion ? String(query.occasion) : undefined,
+      style: query.style ? String(query.style) : undefined,
+      color: query.color ? [...query.color] : undefined, // Copy array
+      size: query.size ? [...query.size] : undefined, // Copy array
+      fit: query.fit ? String(query.fit) : undefined,
+      brands: query.brands ? [...query.brands] : undefined, // Copy array
+      minPrice: query.minPrice,
+      maxPrice: query.maxPrice,
+      material: query.material ? [...query.material] : undefined, // Copy array
+      pattern: query.pattern ? String(query.pattern) : undefined,
+      sustainable: query.sustainable,
+      limit: query.limit,
+      offset: query.offset,
+      userId: query.userId ? String(query.userId) : undefined,
+      sessionId: query.sessionId ? String(query.sessionId) : undefined,
+      timestamp: query.timestamp ? new Date(query.timestamp) : undefined,
+    };
+    
+    // Freeze arrays to prevent mutations
+    if (queryForClosure.color) Object.freeze(queryForClosure.color);
+    if (queryForClosure.size) Object.freeze(queryForClosure.size);
+    if (queryForClosure.brands) Object.freeze(queryForClosure.brands);
+    if (queryForClosure.material) Object.freeze(queryForClosure.material);
+
+    // CRITICAL: Log the query copy we're about to pass
+    this.logger.debug(`[ORCHESTRATOR] About to pass queryForClosure to ${source.name}:`, JSON.stringify({
+      terms: queryForClosure.terms,
+      category: queryForClosure.category,
+      itemType: queryForClosure.itemType,
+    }));
+
+    // CRITICAL: Freeze the query to detect any mutations
+    Object.freeze(queryForClosure);
+
+    // CRITICAL: Capture ALL values as primitives BEFORE creating the closure
+    // This ensures the closure has its own copy of values, not references to the object
+    const capturedTerms = String(queryForClosure.terms || '');
+    const capturedCategory = queryForClosure.category ? String(queryForClosure.category) : undefined;
+    const capturedItemType = queryForClosure.itemType ? String(queryForClosure.itemType) : undefined;
+    const capturedGender = queryForClosure.gender;
+    const capturedOccasion = queryForClosure.occasion ? String(queryForClosure.occasion) : undefined;
+    const capturedStyle = queryForClosure.style ? String(queryForClosure.style) : undefined;
+    const capturedColor = queryForClosure.color ? [...queryForClosure.color] : undefined;
+    const capturedSize = queryForClosure.size ? [...queryForClosure.size] : undefined;
+    const capturedFit = queryForClosure.fit ? String(queryForClosure.fit) : undefined;
+    const capturedBrands = queryForClosure.brands ? [...queryForClosure.brands] : undefined;
+    const capturedMinPrice = queryForClosure.minPrice;
+    const capturedMaxPrice = queryForClosure.maxPrice;
+    const capturedMaterial = queryForClosure.material ? [...queryForClosure.material] : undefined;
+    const capturedPattern = queryForClosure.pattern ? String(queryForClosure.pattern) : undefined;
+    const capturedSustainable = queryForClosure.sustainable;
+    const capturedLimit = queryForClosure.limit;
+    const capturedOffset = queryForClosure.offset;
+    const capturedUserId = queryForClosure.userId ? String(queryForClosure.userId) : undefined;
+    const capturedSessionId = queryForClosure.sessionId ? String(queryForClosure.sessionId) : undefined;
+    const capturedTimestamp = queryForClosure.timestamp ? new Date(queryForClosure.timestamp) : undefined;
+
+    // Freeze captured arrays
+    if (capturedColor) Object.freeze(capturedColor);
+    if (capturedSize) Object.freeze(capturedSize);
+    if (capturedBrands) Object.freeze(capturedBrands);
+    if (capturedMaterial) Object.freeze(capturedMaterial);
+
     return this.circuitBreaker.execute(
       `search-${source.name}`,
       async () => {
-        // Execute search with individual timeout
-        return this.withTimeout(source.search(query), timeout);
+        // CRITICAL: Create query from CAPTURED primitives, not from queryForClosure object
+        // This ensures we use values captured at closure creation time, not current object state
+        const freshQuery: SearchQuery = {
+          terms: capturedTerms,
+          category: capturedCategory,
+          itemType: capturedItemType,
+          gender: capturedGender,
+          occasion: capturedOccasion,
+          style: capturedStyle,
+          color: capturedColor,
+          size: capturedSize,
+          fit: capturedFit,
+          brands: capturedBrands,
+          minPrice: capturedMinPrice,
+          maxPrice: capturedMaxPrice,
+          material: capturedMaterial,
+          pattern: capturedPattern,
+          sustainable: capturedSustainable,
+          limit: capturedLimit,
+          offset: capturedOffset,
+          userId: capturedUserId,
+          sessionId: capturedSessionId,
+          timestamp: capturedTimestamp,
+        };
+
+        // Freeze arrays to prevent mutations
+        if (freshQuery.color) Object.freeze(freshQuery.color);
+        if (freshQuery.size) Object.freeze(freshQuery.size);
+        if (freshQuery.brands) Object.freeze(freshQuery.brands);
+        if (freshQuery.material) Object.freeze(freshQuery.material);
+
+        // Freeze the entire query object
+        Object.freeze(freshQuery);
+
+        this.logger.debug(
+          `[ORCHESTRATOR] Fresh copy inside closure for ${source.name}:`,
+          JSON.stringify({ 
+            terms: freshQuery.terms, 
+            category: freshQuery.category,
+            itemType: freshQuery.itemType,
+          })
+        );
+        
+        // Execute search with individual timeout using the fresh query copy
+        return this.withTimeout(source.search(freshQuery), timeout);
       },
       async () => {
         // Fallback: return empty array

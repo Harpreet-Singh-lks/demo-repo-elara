@@ -71,10 +71,32 @@ export function buildSearchQuery(
 ): SearchQuery {
   // CRITICAL FIX: Use extracted itemType as primary search terms if available
   // The raw message is too conversational for good search results
+  // BUT: If terms already contains slot-specific keywords (e.g., "women pants jeans"),
+  // use those instead of building from itemType
   let searchTerms: string;
 
-  if (filters.itemType) {
+  // Check if terms already contains slot-specific keywords (indicates slot-specific search)
+  // CRITICAL: If terms contains multiple words (like "women pants jeans trousers skirt"),
+  // it's definitely slot-specific and should be used as-is
+  const termsLower = terms.toLowerCase().trim();
+  const wordCount = terms.split(/\s+/).length;
+  const hasMultipleWords = wordCount > 2; // More than 2 words = likely slot-specific
+  const hasSlotSpecificKeywords = 
+    termsLower.includes('pants') || termsLower.includes('jeans') || termsLower.includes('trousers') ||
+    termsLower.includes('shoes') || termsLower.includes('sneakers') || termsLower.includes('boots') ||
+    termsLower.includes('jacket') || termsLower.includes('coat') || termsLower.includes('blazer') ||
+    termsLower.includes('bag') || termsLower.includes('purse') || termsLower.includes('handbag') ||
+    termsLower.includes('dress') || termsLower.includes('gown') ||
+    termsLower.includes('shirt') || termsLower.includes('blouse') || termsLower.includes('top');
+  
+  const hasSlotSpecificTerms = hasMultipleWords || hasSlotSpecificKeywords;
+
+  // CRITICAL: If terms is slot-specific (multiple words or contains keywords), use it directly
+  // Do NOT build from itemType even if it exists
+  // ALWAYS prefer the provided terms if they contain slot-specific keywords or multiple words
+  if (filters.itemType && !hasSlotSpecificTerms && wordCount <= 2) {
     // Build search terms from extracted filters (much better than raw message)
+    // BUT only if terms doesn't already contain slot-specific keywords
     const termParts: string[] = [];
 
     // Add colors first (e.g., "red dress" not "dress red")
@@ -102,8 +124,8 @@ export function buildSearchQuery(
 
     searchTerms = termParts.join(' ');
   } else {
-    // Fallback: clean the raw message
-    searchTerms = cleanSearchTerms(terms);
+    // Use the provided terms (either slot-specific or cleaned raw message)
+    searchTerms = hasSlotSpecificTerms ? terms : cleanSearchTerms(terms);
   }
 
   const query: SearchQuery = {

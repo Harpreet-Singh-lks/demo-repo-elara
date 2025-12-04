@@ -1,0 +1,960 @@
+# agentic_layer.py
+"""
+Enhanced Agentic layer for intelligent product matching and retrieval.
+
+Uses hybrid search across multiple sources:
+- Vector DB (existing catalog)
+- Google Shopping API (real-time)
+- ASOS API (fashion-specific)
+# - Affiliate networks (disabled for now)
+
+Reranks results using Gemini LLM.
+"""
+import asyncio
+import logging
+import json
+import hashlib
+from typing import Dict, List, Optional
+import config
+from services.product_search_service import search_products_hybrid
+from services.ranking_engine import rank_products
+from services.smart_verifier import get_smart_verifier
+from services.shipping_estimator import get_shipping_estimator
+from services.multi_signal_ranker import get_multi_signal_ranker
+from services.monitoring import get_performance_monitor, APITimer
+from infra.cache import cache_get, cache_set
+# from integrations.affiliate_manager import convert_to_affiliate_link
+from contracts.models import Product
+from google import genai
+from google.genai import types
+
+logger = logging.getLogger(__name__)
+
+# Initialize Gemini client for product reranking
+gemini_client = genai.Client(api_key=config.GOOGLE_AI_API_KEY)
+
+RERANK_PROMPT = """You are an expert fashion merchandiser with deep knowledge of style, fit, quality, and value.
+
+**Task**: Rank these product candidates by how well they match the descriptor, considering wardrobe context and event requirements.
+
+**Descriptor**: "{desc}"
+
+**User Context**:
+- Gender: {gender}
+- Occasion: {occasion}
+- Style preferences: {style_prefs}
+- Budget range: ${soft_cap} - ${hard_cap}
+- Required Color: {required_color}
+
+**Event Context**:
+{event_context}
+
+**Wardrobe Context**:
+{wardrobe_context}
+
+**Styling Context**:
+{styling_context}
+
+**Feedback Context**:
+{feedback_context}
+
+**Ranking Criteria** (in order of importance):
+
+**PRIORITY 1: COLOR MATCH (CRITICAL - 50% WEIGHT)**
+- **IF REQUIRED COLOR IS SPECIFIED: COLOR IS MANDATORY - ONLY RETURN PRODUCTS MATCHING THE COLOR**
+- If user wants "pink", ONLY return products that are pink (or very close shades like rose, blush, coral)
+- If user wants "red", ONLY return products that are red (or very close shades like burgundy, maroon, crimson)
+- **CRITICAL RULE**: If required color is specified, REJECT all products that don't match the color
+- **ONLY exception**: If NO products match the required color at all, then return the closest color match (but this should be rare)
+- Color match is MANDATORY when user explicitly requests a color - do NOT return products in different colors
+- **STYLING CONTEXT**: If styling context is provided (user wants to match with a previous item), prioritize products that match/complement the styling item's color. For example, if styling with a green tracksuit, prioritize green or complementary colors for the new item.
+
+**PRIORITY 2: Wardrobe Integration (20%)**
+- Reward products that complete missing parts (e.g., no matching bottoms in wardrobe, so bottoms get higher weight)
+- Penalize items already owned (if user wants something new)
+- Consider how well product works with existing wardrobe items
+
+**PRIORITY 3: Style Match (15%)**
+- How closely does the product match the descriptor?
+- Style accuracy (formal vs casual, cut, silhouette)
+- Material/fabric match
+- Category accuracy
+
+**PRIORITY 4: Value for Money (10%)**
+- Best quality within budget
+- Prefer items at or below soft cap (${soft_cap})
+- Consider brand reputation vs price
+- Quality signals (if available)
+
+**PRIORITY 5: Retailer Trust (5%)**
+- Reliable retailers with good return policies
+- Primary: ASOS, H&M, Zara, Macy's, Amazon Fashion, Urban Outfitters, Revolve
+- Fallback: Bloomingdale's, Target, DSW, Anthropologie, JCPenney, Saks Fifth Avenue, Neiman Marcus
+
+**Product Candidates**:
+{candidates}
+
+**Output**: Return a JSON object with:
+- "top_picks": Array of top 3 product IDs in ranked order (MUST return at least 1 product, even if not perfect match)
+- "reasoning": Brief explanation why the #1 pick is best (1 sentence)
+
+**CRITICAL**: You MUST return at least 1 product ID in top_picks. Even if no product perfectly matches all criteria, return the BEST available option. Never return an empty array.
+
+Example:
+{{
+  "top_picks": ["chatgpt-123", "asos-456", "vector-789"],
+  "reasoning": "Best match for formal style at excellent price point from trusted retailer"
+}}
+
+Return ONLY valid JSON, no additional text.
+"""
+
+
+async def find_candidates_for_descriptor(
+    desc: str,
+    budget: Dict,
+    retailers: List[str],
+    filters: Dict = None,
+    required_color: str = None
+) -> List[Product]:
+    """
+    Searches for product candidates using HYBRID multi-source search.
+
+    NEW: Uses hybrid search service to query:
+    - Vector DB (existing products)
+    - Google Shopping API (real-time)
+    - ASOS API (fashion-specific)
+    - Future: Web scrapers
+
+    Args:
+        desc: Natural language description of the desired item
+        budget: Budget dict with soft_cap and hard_cap
+        retailers: List of allowed retailer names
+        filters: Optional filters (gender, color, size, brand)
+        required_color: REQUIRED color constraint (e.g., "red", "navy") - must be exact match
+
+    Returns:
+        List of Product objects from multiple sources
+    """
+    # Merge required color into filters
+    merged_filters = filters or {}
+    if required_color and required_color.strip():  # Check for non-empty string
+        merged_filters["required_color"] = required_color
+        # Also append to descriptor for better search matching
+        if required_color.lower() not in desc.lower():
+            desc = f"{required_color} {desc}"
+
+    # Use new hybrid search service
+    products = await search_products_hybrid(
+        descriptor=desc,
+        budget=budget,
+        filters=merged_filters,
+        retailers_allowlist=retailers,
+        k=50  # Get top 50 candidates
+    )
+
+    return products
+
+
+async def llm_rerank(
+    descriptor: str,
+    candidates: List[Product],
+    ctx: Dict = None,
+    required_color: str = None,
+    wardrobe_context: Optional[Dict] = None,
+    feedback_context: Optional[Dict] = None
+) -> List[str]:
+    """
+    Uses a lightweight LLM to rerank product candidates with rich context.
+    
+    ENHANCED: Includes wardrobe context, event context, and feedback context.
+
+    OPTIMIZED: Uses caching to avoid redundant LLM calls for similar queries.
+
+    Args:
+        descriptor: The original item description
+        candidates: List of Product objects
+        ctx: Context dict with user preferences, occasion, budget
+        required_color: REQUIRED color constraint - only rank products matching this color
+        wardrobe_context: Wardrobe context (what user owns, gaps)
+        feedback_context: User feedback (likes, dislikes, preferences)
+
+    Returns:
+        List of top product IDs in ranked order
+    """
+    if not candidates:
+        return []
+
+    # Extract context or use defaults
+    if ctx:
+        gender = ctx.get("session", {}).get("gender", "unisex")
+        occasion = ctx.get("session", {}).get("occasion", "casual")
+        style_prefs = ", ".join(ctx.get("user_profile", {}).get("style_keywords", ["classic", "versatile"]))
+        soft_cap = ctx.get("constraints", {}).get("budget", {}).get("soft_cap", 150)
+        hard_cap = ctx.get("constraints", {}).get("budget", {}).get("hard_cap", 300)
+        # Extract required color from context if not provided
+        if not required_color:
+            required_color = ctx.get("constraints", {}).get("required_color")
+        
+        # Build event context
+        event_context = f"""
+- Event: {ctx.get('session', {}).get('occasion', 'casual')}
+- Dress Code: {ctx.get('session', {}).get('dress_code', 'casual')}
+- Venue: {ctx.get('session', {}).get('location', 'N/A')}
+- Weather: {ctx.get('weather_compact', {}).get('conditions', 'N/A')} ({ctx.get('weather_compact', {}).get('temp_c', 'N/A')}°C)
+"""
+    else:
+        gender, occasion, style_prefs = "unisex", "casual", "classic"
+        soft_cap, hard_cap = 150, 300
+        event_context = "No event context available"
+
+    # Build wardrobe context
+    if wardrobe_context:
+        wardrobe_items = wardrobe_context.get("items", [])
+        wardrobe_summary = f"""
+- User owns {len(wardrobe_items)} items
+- Categories: {', '.join(set(item.get('category', '') for item in wardrobe_items))}
+- Available colors: {', '.join(set(color for item in wardrobe_items for color in item.get('colors', [])))}
+- Gaps: {', '.join(wardrobe_context.get('gaps', []))}
+"""
+    else:
+        wardrobe_summary = "No wardrobe information available"
+
+    # Build styling context (for matching with previous items)
+    styling_item = ctx.get("styling_item") if ctx else None
+    if styling_item:
+        matching_recs = styling_item.get("matching_recommendations", {})
+        matching_colors = matching_recs.get("colors", [])
+        matching_style = matching_recs.get("style", "")
+        matching_type = matching_recs.get("type", "")
+        
+        styling_summary = f"""
+- User wants to style/match with: {styling_item.get('item_name', 'previous item')}
+- Color to match: {styling_item.get('color', 'N/A')}
+- Category: {styling_item.get('category', 'N/A')}
+- **MATCHING RECOMMENDATIONS** (from Gemini reasoning):
+  * Recommended colors: {', '.join(matching_colors) if matching_colors else 'N/A'}
+  * Recommended style: {matching_style if matching_style else 'N/A'}
+  * Recommended type: {matching_type if matching_type else 'N/A'}
+- **CRITICAL**: Products should complement/match this item's color and style. Prioritize colors from matching recommendations: {', '.join(matching_colors[:3]) if matching_colors else 'any complementary colors'}.
+- **REASONING**: Use fashion knowledge to select products that would look best with {styling_item.get('item_name', 'the styling item')}. Consider color harmony, style coordination, and overall aesthetic.
+"""
+    else:
+        styling_summary = "No styling context - user is not matching with a previous item"
+
+    # Build feedback context
+    if feedback_context:
+        disliked_products = feedback_context.get("disliked_product_ids", [])
+        liked_colors = feedback_context.get("liked_colors", [])
+        disliked_colors = feedback_context.get("disliked_colors", [])
+        feedback_summary = f"""
+- Disliked products: {len(disliked_products)} items (EXCLUDE these product IDs: {', '.join(disliked_products[:5])})
+- Liked colors: {', '.join(liked_colors) if liked_colors else 'None specified'}
+- Disliked colors: {', '.join(disliked_colors) if disliked_colors else 'None specified'}
+"""
+    else:
+        feedback_summary = "No feedback available"
+
+    # Build candidate snippet (limit to top 10 for faster processing)
+    candidate_ids = [c.id for c in candidates[:10]]
+    snippet = "\n".join([
+        f"- {c.id}: {c.title} | {c.retailer} | ${c.price} {c.currency} | Color: {c.color or 'N/A'}"
+        for c in candidates[:10]
+    ])
+
+    # Generate cache key from descriptor, context, and candidate IDs
+    cache_key_data = {
+        "descriptor": descriptor.lower().strip(),
+        "gender": gender,
+        "occasion": occasion,
+        "style_prefs": style_prefs,
+        "soft_cap": soft_cap,
+        "hard_cap": hard_cap,
+        "required_color": required_color or "any",
+        "candidate_ids": sorted(candidate_ids)  # Sort for consistency
+    }
+    cache_key_str = json.dumps(cache_key_data, sort_keys=True)
+    cache_key_hash = hashlib.sha256(cache_key_str.encode()).hexdigest()
+    cache_key = f"llm_rerank:{cache_key_hash}"
+
+    # Check cache first
+    monitor = get_performance_monitor()
+    cached_result = cache_get(cache_key)
+    if cached_result:
+        logger.info(f"[LLM Rerank] Cache HIT for descriptor: {descriptor[:50]}")
+        if hasattr(monitor, 'record_cache_access'):
+            monitor.record_cache_access(cache_key, hit=True)
+        return cached_result.get("top_picks", [])
+
+    if hasattr(monitor, 'record_cache_access'):
+        monitor.record_cache_access(cache_key, hit=False)
+
+    # Cache miss - call LLM
+    logger.info(f"[LLM Rerank] Cache MISS - calling LLM for: {descriptor[:50]}")
+
+    text = RERANK_PROMPT.format(
+        desc=descriptor,
+        gender=gender,
+        occasion=occasion,
+        style_prefs=style_prefs,
+        soft_cap=soft_cap,
+        hard_cap=hard_cap,
+        required_color=required_color or "any color acceptable",
+        event_context=event_context,
+        wardrobe_context=wardrobe_summary,
+        styling_context=styling_summary,
+        feedback_context=feedback_summary,
+        candidates=snippet
+    )
+
+    try:
+        # Use Gemini 2.0 Flash for fast product reranking
+        # Wrap in asyncio.to_thread since generate_content is synchronous
+        response = await asyncio.to_thread(
+            gemini_client.models.generate_content,
+            model=config.GEMINI_MINI_MODEL,
+            contents=text,
+            config=types.GenerateContentConfig(
+                temperature=0.7,
+                top_p=0.95,
+                top_k=40,
+                max_output_tokens=2048,
+                response_mime_type="application/json"
+            )
+        )
+        content = response.text
+        parsed = json.loads(content)
+        ids = parsed.get("top_picks") or parsed.get("ids") or []
+
+        # Log reasoning if available
+        reasoning = parsed.get("reasoning")
+        if reasoning:
+            print(f"  [Rerank] {descriptor[:50]}... → {reasoning}")
+
+        result = ids if isinstance(ids, list) else []
+
+        # FALLBACK: If LLM returned empty array, use top candidates
+        if not result or len(result) == 0:
+            logger.warning(f"[LLM Rerank] LLM returned empty top_picks, using top 3 candidates as fallback")
+            result = [c.id for c in candidates[:3]]
+            # Don't cache empty results
+            return result
+
+        # Cache result (48 hour TTL - product rankings are stable for same context, increased from 12h)
+        cache_set(cache_key, {"top_picks": result, "reasoning": reasoning}, ttl=172800)
+
+        return result
+
+    except Exception as e:
+        print(f"  [Rerank] Error: {e} - falling back to top candidates")
+        # Fallback: return top 3 by vector similarity
+        fallback_result = [c.id for c in candidates[:3]]
+        # Cache fallback result with shorter TTL (1 hour)
+        cache_set(cache_key, {"top_picks": fallback_result}, ttl=3600)
+        return fallback_result
+
+
+def pick_first_by_ids(ids: List[str], candidates: List[Product]) -> List[Product]:
+    """
+    Returns products in the order specified by IDs.
+    """
+    index = {c.id: c for c in candidates}
+    return [index[i] for i in ids if i in index]
+
+
+async def fetch_buy_links(llm_output: dict, ctx: dict) -> dict:
+    """
+    Main agentic function: enriches LLM output with actual product matches.
+
+    For each composition item marked as 'online', this function:
+    1. Searches the product catalog
+    2. Filters disliked products (from feedback)
+    3. Reranks results using LLM with wardrobe/feedback context
+    4. Attaches the best match with price, image, and buy link
+
+    Args:
+        llm_output: Output from llm_reasoning.generate_outfits
+        ctx: Context pack from deterministic layer
+
+    Returns:
+        Enriched dict with final_recommendations and scored outfits
+    """
+    retailers = ctx["constraints"]["retailers_allowlist"]
+    budget = ctx["constraints"]["budget"]
+    session_id = ctx.get("session", {}).get("session_id", "")
+    
+    # Extract gender from context for filtering
+    gender = ctx.get("session", {}).get("gender", "unisex")
+    required_attrs = ctx.get("required_attributes", {})
+    
+    # Load feedback context (disliked products)
+    feedback_context = await _load_feedback_context(session_id)
+    
+    # Load wardrobe context
+    wardrobe_context = await _load_wardrobe_context(session_id, ctx)
+    
+    logger.info(f"[fetch_buy_links] Starting with gender={gender}, required_attrs={required_attrs}")
+    logger.info(f"[fetch_buy_links] Feedback: {len(feedback_context.get('disliked_product_ids', []))} disliked products")
+
+    tasks = []
+    plan = []
+
+    # Phase 1: Collect all online items and prepare search tasks
+    for outfit in llm_output["outfits"]:
+        enriched_items = []
+        for comp in outfit["composition"]:
+            if comp["source"] == "online":
+                # Extract color requirement from composition (may be None)
+                required_color = comp.get("color_requirement") or None
+                
+                # Build comprehensive filters including gender
+                search_filters = {
+                    "gender": gender,  # CRITICAL: Always include gender
+                    "required_color": required_color
+                }
+                
+                # Enhance descriptor with gender and color if not already present
+                descriptor = comp["descriptor"] or ""
+                gender_term = ""
+                if gender == "men":
+                    gender_term = "men's"
+                elif gender == "women":
+                    gender_term = "women's"
+                
+                # CRITICAL: Ensure color requirement is in descriptor if specified
+                required_color = comp.get("color_requirement")
+                if required_color:
+                    descriptor_lower = descriptor.lower()
+                    required_color_lower = required_color.lower()
+                    # Check if color is already in descriptor
+                    if required_color_lower not in descriptor_lower:
+                        # Add color to descriptor (prepend for better search results)
+                        descriptor = f"{required_color} {descriptor}".strip()
+                        logger.info(f"[fetch_buy_links] Added color '{required_color}' to descriptor: {descriptor}")
+                
+                # Replace "unisex" with correct gender prefix if user specified a gender
+                if gender_term and gender != "unisex":
+                    descriptor_lower = descriptor.lower()
+                    # Replace "unisex" with the correct gender prefix
+                    if "unisex" in descriptor_lower:
+                        descriptor = descriptor.replace("unisex", gender_term).replace("Unisex", gender_term.capitalize())
+                        logger.info(f"[fetch_buy_links] Replaced 'unisex' with '{gender_term}' in descriptor: {descriptor}")
+                    # Add gender prefix if not present
+                    elif gender_term not in descriptor_lower:
+                        descriptor = f"{gender_term} {descriptor}"
+                
+                logger.info(f"[fetch_buy_links] Searching for: '{descriptor}' with filters: {search_filters}")
+
+                # Get user profile and session prefs from context
+                user_profile = ctx.get("user_profile", {})
+                session_prefs = {
+                    "occasion": ctx.get("session", {}).get("occasion"),
+                    "style": ctx.get("session", {}).get("vibe"),
+                    "dress_code": ctx.get("session", {}).get("dress_code"),
+                    "budget": budget
+                }
+                
+                # Queue async product search with enhanced query
+                # Note: user_profile, session_prefs, wardrobe_context are already in ctx and filters
+                tasks.append(find_candidates_for_descriptor(
+                    descriptor,
+                    budget,
+                    retailers,
+                    filters=search_filters,
+                    required_color=required_color if required_color else None
+                ))
+                plan.append((outfit, comp))
+            else:
+                # Wardrobe items pass through unchanged
+                enriched_items.append({**comp, "product": None})
+
+        outfit["_pending_online"] = enriched_items
+
+    # Phase 2: Execute searches with controlled concurrency
+    # OPTIMIZED: Process all searches in parallel (or larger batches) for speed
+    results = []
+    if tasks:
+        batch_size = config.SEARCH_BATCH_SIZE
+        print(f"[ProductMatch] Processing {len(tasks)} searches in batches of {batch_size}...")
+
+        # OPTIMIZATION: If batch size is large enough, process all at once
+        if len(tasks) <= batch_size:
+            # All searches fit in one batch - execute all in parallel
+            print(f"[ProductMatch] Executing all {len(tasks)} searches in parallel...")
+            batch_results = await asyncio.gather(*tasks, return_exceptions=True)
+            
+            # Handle exceptions and collect results
+            for result in batch_results:
+                if isinstance(result, Exception):
+                    logger.warning(f"[ProductMatch] Search failed: {result}")
+                    results.append([])  # Empty list for failed search
+                elif isinstance(result, list):
+                    results.append(result)
+                else:
+                    results.append([])
+        else:
+            # Multiple batches needed
+            for i in range(0, len(tasks), batch_size):
+                batch = tasks[i:i + batch_size]
+                batch_num = (i // batch_size) + 1
+                total_batches = (len(tasks) + batch_size - 1) // batch_size
+
+                print(f"[ProductMatch] Batch {batch_num}/{total_batches}: {len(batch)} parallel searches...")
+
+                # Execute batch in parallel
+                batch_results = await asyncio.gather(*batch, return_exceptions=True)
+
+                # Handle exceptions and collect results
+                for result in batch_results:
+                    if isinstance(result, Exception):
+                        logger.warning(f"[ProductMatch] Search failed: {result}")
+                        results.append([])  # Empty list for failed search
+                    elif isinstance(result, list):
+                        results.append(result)
+                    else:
+                        results.append([])
+
+                # OPTIMIZATION: Reduced delay between batches (only if needed for rate limiting)
+                if i + batch_size < len(tasks) and config.SEARCH_BATCH_DELAY > 0:
+                    await asyncio.sleep(config.SEARCH_BATCH_DELAY)
+
+    # Phase 3: Verify, estimate delivery, and rank products
+    # OPTIMIZATION: Process all items in parallel for maximum speed
+    async def process_single_item(idx: int, outfit_comp_pair: tuple):
+        """Process a single item: retry if needed, verify, rank, and select best product"""
+        (outfit, comp) = outfit_comp_pair
+        candidates = results[idx]
+
+        print(f"[ProductMatch] '{comp['descriptor']}' -> {len(candidates)} candidates found")
+
+        if not candidates:
+            # RETRY LOGIC: Try with relaxed filters if initial search failed
+            logger.warning(f"⚠️ No candidates found for '{comp['descriptor']}', trying relaxed search...")
+            
+            # Extract color requirement
+            required_color = comp.get("color_requirement") or None
+            
+            # Retry with relaxed color matching
+            relaxed_candidates = await find_candidates_for_descriptor(
+                comp["descriptor"],
+                budget,
+                retailers,
+                filters={
+                    "gender": gender,  # Keep gender strict
+                    "required_color": None  # Remove color requirement for retry
+                },
+                required_color=None
+            )
+            
+            if relaxed_candidates:
+                logger.info(f"✅ Found {len(relaxed_candidates)} candidates with relaxed filters")
+                candidates = relaxed_candidates
+            else:
+                # Still no results - try without gender filter as last resort (but log warning)
+                logger.warning(f"⚠️ Still no results, trying without gender filter as last resort...")
+                last_resort_candidates = await find_candidates_for_descriptor(
+                    comp["descriptor"],
+                    budget,
+                    retailers,
+                    filters={
+                        "gender": None,  # Remove gender requirement
+                        "required_color": None
+                    },
+                    required_color=None
+                )
+                
+                if last_resort_candidates:
+                    logger.warning(f"⚠️ Found {len(last_resort_candidates)} candidates without gender filter (may not match user's gender)")
+                    candidates = last_resort_candidates
+        
+        if not candidates:
+            # CRITICAL: Don't give up - try one more time with very relaxed filters
+            logger.warning(f"⚠️ Still no candidates after retries for '{comp['descriptor']}', trying ultra-relaxed search...")
+            ultra_relaxed_candidates = await find_candidates_for_descriptor(
+                comp["descriptor"],
+                budget,
+                retailers,
+                filters={
+                    "gender": None,  # Remove all filters
+                    "required_color": None
+                },
+                required_color=None
+            )
+            
+            if ultra_relaxed_candidates:
+                logger.info(f"✅ Found {len(ultra_relaxed_candidates)} candidates with ultra-relaxed filters")
+                candidates = ultra_relaxed_candidates
+            else:
+                # Last resort: log error but still try to continue
+                logger.error(f"❌ CRITICAL: Failed to find ANY products for '{comp['descriptor']}' - outfit will be incomplete")
+                comp["product"] = None
+                outfit["_pending_online"].append(comp)
+                return
+
+        # Extract user requirements from context
+        required_size = comp.get("size") or ctx.get("constraints", {}).get("size")
+        required_color = comp.get("color") or ctx.get("constraints", {}).get("color")
+        zip_code = ctx.get("constraints", {}).get("zip_code")
+        delivery_deadline_days = ctx.get("constraints", {}).get("delivery_deadline_days")
+        max_price = budget.get("hard_cap")
+        style_keywords = comp.get("descriptor", "").split()  # Simple keyword extraction
+
+        # Step 1: Verify products (in-stock, size availability)
+        verifier = get_smart_verifier()
+        import time
+        verify_start = time.time()
+        verification_results = await verifier.verify_batch(
+            candidates,
+            required_size=required_size,
+            required_color=required_color,
+            zip_code=zip_code,
+            max_concurrent=config.MAX_CONCURRENT_VERIFICATION
+        )
+        verify_time_ms = (time.time() - verify_start) * 1000
+        
+        # Record verification metrics
+        monitor = get_performance_monitor()
+        for i, (product, result) in enumerate(zip(candidates, verification_results)):
+            if result:
+                monitor.record_verification(
+                    product_url=product.url,
+                    verified=result.verified,
+                    strategy_used=result.strategy_used,
+                    response_time_ms=verify_time_ms / len(candidates) if candidates else 0
+                )
+
+        # Step 2: Estimate delivery times (OPTIMIZED: parallelize)
+        shipping_estimator = get_shipping_estimator()
+        if zip_code:
+            # OPTIMIZATION: Parallelize delivery estimates
+            delivery_tasks = [
+                shipping_estimator.estimate_delivery(product, zip_code, retailer=product.retailer)
+                for product in candidates
+            ]
+            delivery_estimates = await asyncio.gather(*delivery_tasks, return_exceptions=True)
+            # Convert exceptions to None
+            delivery_estimates = [e if not isinstance(e, Exception) else None for e in delivery_estimates]
+        else:
+            delivery_estimates = [None] * len(candidates)
+
+        # Step 3: Multi-signal ranking (replaces/supplements LLM reranking)
+        ranker = get_multi_signal_ranker()
+        ranked_products = ranker.rank_products(
+            products=candidates,
+            verification_results=verification_results,
+            delivery_estimates=delivery_estimates,
+            max_price=max_price,
+            required_size=required_size,
+            delivery_deadline_days=delivery_deadline_days,
+            style_keywords=style_keywords
+        )
+
+        # Step 4: Optional LLM rerank on top N products (for style matching)
+        # Filter out disliked products BEFORE reranking
+        disliked_urls = {p.get("product_url") for p in feedback_context.get("disliked_products", [])}
+        filtered_candidates = [p for p in ranked_products if p.url not in disliked_urls]
+        
+        if not filtered_candidates:
+            logger.warning(f"[fetch_buy_links] All candidates filtered by feedback, using original list")
+            filtered_candidates = ranked_products
+        
+        if filtered_candidates and config.ENABLE_LLM_RERANK:
+            # Extract color requirement from composition (may be None)
+            required_color = comp.get("color_requirement") or None
+            # Use top 10 filtered candidates for LLM reranking
+            top_filtered = filtered_candidates[:10]
+            ids = await llm_rerank(
+                comp["descriptor"],
+                top_filtered,
+                ctx,
+                required_color=required_color if required_color else None,
+                wardrobe_context=wardrobe_context,
+                feedback_context=feedback_context
+            )
+            
+            # FALLBACK: If LLM reranking returns empty (too strict), use multi-signal ranking results
+            if not ids or len(ids) == 0:
+                logger.warning(f"⚠️ LLM reranking returned empty, using multi-signal ranking results")
+                ids = [p.id for p in filtered_candidates[:3]]  # Use top 3 from multi-signal ranking
+            picks = pick_first_by_ids(ids, top_filtered) or top_filtered[:1]
+        else:
+            picks = filtered_candidates[:3]  # Top 3 from multi-signal ranking
+
+        print(f"[ProductMatch] '{comp['descriptor']}' -> {len(picks)} products selected")
+        if picks:
+            print(f"[ProductMatch] Top product score: {picks[0].relevance_score:.3f}")
+
+        # Attach best match with validation
+        if picks:
+            product = picks[0]
+            
+            # CRITICAL VALIDATION: Filter out wrong-gender products
+            gender = ctx.get("session", {}).get("gender", "unisex")
+            product_title_lower = (product.title or "").lower()
+            product_retailer_lower = (product.retailer or "").lower()
+            
+            # Check if product is for wrong gender
+            is_women_item = "women's" in product_title_lower or "women" in product_title_lower or "womens" in product_title_lower
+            is_men_item = "men's" in product_title_lower or "men" in product_title_lower or "mens" in product_title_lower
+            
+            if gender == "men" and is_women_item:
+                logger.error(f"❌ REJECTED: Wrong gender product for male user: {product.title}")
+                # Try to find a men's alternative from picks
+                men_alternative = None
+                for p in picks[1:]:
+                    p_title_lower = (p.title or "").lower()
+                    if "men's" in p_title_lower or "men" in p_title_lower:
+                        men_alternative = p
+                        break
+                if men_alternative:
+                    logger.info(f"✅ Using men's alternative: {men_alternative.title}")
+                    product = men_alternative
+                else:
+                    logger.error(f"❌ No men's alternative found, setting product to None")
+                    product = None
+            elif gender == "women" and is_men_item and not is_women_item:
+                logger.error(f"❌ REJECTED: Wrong gender product for female user: {product.title}")
+                # Try to find a women's alternative from picks
+                women_alternative = None
+                for p in picks[1:]:
+                    p_title_lower = (p.title or "").lower()
+                    if "women's" in p_title_lower or "women" in p_title_lower:
+                        women_alternative = p
+                        break
+                if women_alternative:
+                    logger.info(f"✅ Using women's alternative: {women_alternative.title}")
+                    product = women_alternative
+                else:
+                    logger.error(f"❌ No women's alternative found, setting product to None")
+                    product = None
+            
+            # CRITICAL VALIDATION: Check color requirement
+            required_color = comp.get("color_requirement")
+            if required_color and product:
+                product_color = (product.color or "").lower()
+                product_title_lower = (product.title or "").lower()
+                required_color_lower = required_color.lower()
+                
+                # Check if product matches required color
+                color_match = (
+                    required_color_lower in product_color or
+                    required_color_lower in product_title_lower or
+                    product_color in required_color_lower
+                )
+                
+                if not color_match:
+                    logger.warning(f"⚠️ Color mismatch: Required '{required_color}', but product is '{product.color}' - {product.title}")
+                    # Try to find a color-matched alternative
+                    color_alternative = None
+                    for p in picks[1:]:
+                        p_color = (p.color or "").lower()
+                        p_title_lower = (p.title or "").lower()
+                        if required_color_lower in p_color or required_color_lower in p_title_lower:
+                            color_alternative = p
+                            break
+                    if color_alternative:
+                        logger.info(f"✅ Using color-matched alternative: {color_alternative.title}")
+                        product = color_alternative
+                    else:
+                        logger.warning(f"⚠️ No color-matched alternative found, keeping current product (may need manual review)")
+            
+            comp["product"] = product
+        else:
+            comp["product"] = None
+
+        outfit["_pending_online"].append(comp)
+
+    # OPTIMIZATION: Process all items in parallel (or in batches if too many)
+    if config.ENABLE_PARALLEL_PROCESSING and len(plan) > 1:
+        print(f"[ProductMatch] Processing {len(plan)} items in parallel...")
+        # Process all items in parallel
+        await asyncio.gather(*[
+            process_single_item(i, plan[i])
+            for i in range(len(plan))
+        ], return_exceptions=True)
+    else:
+        # Fallback: sequential processing (for debugging or if disabled)
+        for idx, outfit_comp_pair in enumerate(plan):
+            await process_single_item(idx, outfit_comp_pair)
+
+    # Phase 4: Stitch together final recommendations
+    final = {"final_recommendations": []}
+
+    for outfit in llm_output["outfits"]:
+        items = []
+
+        for comp in outfit["_pending_online"]:
+            if comp["source"] == "wardrobe":
+                items.append({
+                    "item_type": "wardrobe",  # Clear distinction: from user's wardrobe
+                    "slot": comp["slot"],
+                    "source": "wardrobe",
+                    "wardrobe_item_id": comp["wardrobe_item_id"]
+                })
+            else:
+                p = comp.get("product")
+                if p:
+                    # Use original URL (affiliate links disabled for now)
+                    buy_link = p.url
+                    # buy_link = p.affiliate_link if p.affiliate_link else p.url
+
+                    items.append({
+                        "item_type": "purchase",  # Clear distinction: needs to be purchased
+                        "slot": comp["slot"],
+                        "source": p.retailer,
+                        "retailer": p.retailer,  # Explicit retailer field for clarity
+                        "name": p.title,
+                        "price": {"value": float(p.price), "currency": p.currency} if p.price is not None else None,
+                        "image": p.image,
+                        "buy_link": buy_link,
+                        "match_explainer": comp.get("descriptor", ""),
+                        "brand": p.brand,
+                        # "affiliate_commission": p.commission_rate  # Disabled for now
+                    })
+                else:
+                    # Product search failed - log warning
+                    print(f"⚠️  [Incomplete Outfit] No product found for {comp.get('slot', 'unknown slot')}: '{comp.get('descriptor', 'no description')}'")
+                    print(f"   This item will be missing from the '{outfit['name']}' outfit")
+
+        # Validate outfit completeness (ENHANCED - checks all requirements)
+        slots = {item.get("slot") for item in items}
+        slot_counts = {}
+        for item in items:
+            slot = item.get("slot")
+            slot_counts[slot] = slot_counts.get(slot, 0) + 1
+        
+        has_top = any(s in slots for s in ["top", "dress", "jumpsuit", "one_piece"])
+        has_bottom = "bottom" in slots or any(s in slots for s in ["dress", "jumpsuit", "one_piece"])
+        has_footwear = "footwear" in slots
+        has_outerwear = "outerwear" in slots
+        accessory_count = slot_counts.get("accessory", 0)
+        
+        # Determine gender from context
+        gender = ctx.get("session", {}).get("gender", "unisex")
+        
+        # Enhanced validation rules
+        errors = []
+        warnings = []
+        
+        # Check required slots
+        if not has_top:
+            errors.append("Missing: Top/Dress/One-piece")
+        if not has_bottom:
+            errors.append("Missing: Bottom/Pants")
+        if not has_footwear:
+            errors.append("Missing: Footwear")
+        
+        # CRITICAL: If outerwear is present, top must also be present
+        if has_outerwear and not has_top:
+            errors.append("CRITICAL: Outfit has outerwear (blazer/jacket) but NO TOP underneath! Outerwear requires a shirt/top underneath.")
+        
+        # Check accessories (mandatory)
+        if gender == "men":
+            if accessory_count < 2:
+                errors.append(f"Missing accessories: Only {accessory_count} accessories (minimum: 2 for men's outfits)")
+        elif gender == "women":
+            if accessory_count < 4:
+                errors.append(f"Missing accessories: Only {accessory_count} accessories (minimum: 4 for women's outfits)")
+        
+        # Check minimum item count
+        min_items = 5 if gender == "men" else 7
+        if len(items) < min_items:
+            errors.append(f"Too few items: Only {len(items)} items (minimum: {min_items} for {gender} outfits)")
+        
+        # Log warnings/errors
+        if errors:
+            print(f"❌ [INCOMPLETE OUTFIT] '{outfit['name']}' has {len(errors)} critical issue(s):")
+            for error in errors:
+                print(f"   - {error}")
+            logger.warning(f"[OutfitValidation] Incomplete outfit '{outfit['name']}': {errors}")
+        elif warnings:
+            print(f"⚠️  [Outfit Warning] '{outfit['name']}': {warnings}")
+        
+        is_complete = len(errors) == 0
+
+        final["final_recommendations"].append({
+            "look": outfit["name"],
+            "items": items
+        })
+
+        # Clean up temporary field
+        del outfit["_pending_online"]
+
+    # Also return outfits for scoring
+    final["outfits"] = llm_output["outfits"]
+
+    return final
+
+
+async def _load_feedback_context(session_id: str) -> Dict:
+    """Load user feedback context (disliked products, preferences)"""
+    try:
+        from backend.db.mongodb import MongoDB
+        db = MongoDB.get_db()
+        
+        # Get disliked products
+        feedback = await db.user_feedback.find({
+            "session_id": session_id,
+            "feedback_type": {"$in": ["dislike", "too_expensive", "not_my_style", "wrong_size"]}
+        }).to_list(length=100)
+        
+        disliked_product_ids = [f["product_id"] for f in feedback if f.get("product_id")]
+        disliked_products = [
+            {"product_id": f["product_id"], "product_url": f.get("product_url")}
+            for f in feedback
+        ]
+        
+        # Extract color preferences from feedback
+        liked_colors = []
+        disliked_colors = []
+        for f in feedback:
+            reason = f.get("reason", "").lower()
+            if "color" in reason or "colour" in reason:
+                # Simple extraction (can be enhanced with NLP)
+                if "like" in reason or "love" in reason:
+                    # Extract color mentions
+                    pass
+                elif "dislike" in reason or "hate" in reason:
+                    # Extract color mentions
+                    pass
+        
+        return {
+            "disliked_product_ids": disliked_product_ids,
+            "disliked_products": disliked_products,
+            "liked_colors": liked_colors,
+            "disliked_colors": disliked_colors
+        }
+    except Exception as e:
+        logger.warning(f"Error loading feedback context: {e}")
+        return {
+            "disliked_product_ids": [],
+            "disliked_products": [],
+            "liked_colors": [],
+            "disliked_colors": []
+        }
+
+
+async def _load_wardrobe_context(session_id: str, ctx: Dict) -> Dict:
+    """Load wardrobe context for reranking"""
+    try:
+        from services.wardrobe_index import get_wardrobe_index
+        wardrobe_index = get_wardrobe_index()
+        
+        # Get wardrobe summary
+        summary = await wardrobe_index.get_wardrobe_summary(session_id)
+        
+        # Get wardrobe items
+        items = await wardrobe_index.search_wardrobe(session_id, "")
+        
+        return {
+            "items": items,
+            "summary": summary,
+            "gaps": []  # Can be enhanced with gap detection
+        }
+    except Exception as e:
+        logger.warning(f"Error loading wardrobe context: {e}")
+        return {
+            "items": [],
+            "summary": {},
+            "gaps": []
+        }

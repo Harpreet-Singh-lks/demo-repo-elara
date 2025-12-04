@@ -276,7 +276,7 @@ STEP 2: CLASSIFY FASHION-RELATED INTENTS
 
 Only if the message IS about fashion, classify into ONE of these intents:
 
-1. **general_chat**: Greetings, thanks, or off-topic messages
+1. general_chat: Greetings, thanks, or off-topic messages
    Examples: "Hi!", "Hello", "Thanks!", "Bye", "Good morning"
    Also use for: Off-topic questions (tech, food, news, etc.)
 

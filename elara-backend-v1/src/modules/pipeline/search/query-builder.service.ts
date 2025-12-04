@@ -14,42 +14,130 @@ export class QueryBuilderService {
 
   /**
    * Build query string for Oxylabs Google Shopping API
-   * SIMPLIFIED: Uses exact category terms to prevent cross-contamination
+   * FIXED: Always includes search terms and uses proper category filtering
    */
   buildOxylabsQuery(query: SearchQuery): string {
+    // CRITICAL: Log the query object as received to debug mutation issues
+    this.logger.debug(`[OXYLABS QUERY] Received query object:`, JSON.stringify({
+      terms: query.terms,
+      category: query.category,
+      itemType: query.itemType,
+      gender: query.gender,
+    }));
+
     const parts: string[] = [];
 
     // CRITICAL: Start with the MOST SPECIFIC term first
     // Prefer explicit category when available; fallback to itemType
-    const slot = (query.category || query.itemType || '').toLowerCase();
-    if (slot) {
-      // Use EXACT category terms, not generic ones
-      const categoryMap: Record<string, string> = {
-        'top': 'women tops shirts blouses tees',
-        'bottom': 'women pants jeans trousers skirts',
-        'shoes': 'women shoes sneakers boots heels',
-        'dress': 'women dresses',
-        'outerwear': 'women jackets coats blazers',
-        'accessories': 'women bags purses handbags',
-      };
+    // IMPORTANT: Use category first, then itemType - category is more reliable
+    let slot = (query.category || query.itemType || '').toLowerCase();
+    
+    // CRITICAL FIX: If category/itemType doesn't match the terms, infer from terms
+    // This handles cases where category was mutated or overridden
+    if (query.terms && slot) {
+      const termsLower = query.terms.toLowerCase();
+      // Check if terms contain slot-specific keywords that don't match the slot
+      if (slot === 'top' && (termsLower.includes('pants') || termsLower.includes('jeans') || termsLower.includes('trousers') || termsLower.includes('skirt'))) {
+        this.logger.warn(`[OXYLABS QUERY] ⚠️ Category mismatch! Slot is "top" but terms suggest "bottom". Using terms to infer correct slot.`);
+        slot = 'bottom';
+      } else if (slot === 'top' && (termsLower.includes('shoes') || termsLower.includes('sneakers') || termsLower.includes('boots') || termsLower.includes('heels'))) {
+        this.logger.warn(`[OXYLABS QUERY] ⚠️ Category mismatch! Slot is "top" but terms suggest "shoes". Using terms to infer correct slot.`);
+        slot = 'shoes';
+      } else if (slot === 'top' && (termsLower.includes('bag') || termsLower.includes('purse') || termsLower.includes('handbag') || termsLower.includes('tote'))) {
+        this.logger.warn(`[OXYLABS QUERY] ⚠️ Category mismatch! Slot is "top" but terms suggest "accessories". Using terms to infer correct slot.`);
+        slot = 'accessories';
+      } else if (slot === 'top' && (termsLower.includes('jacket') || termsLower.includes('coat') || termsLower.includes('blazer') || termsLower.includes('cardigan'))) {
+        this.logger.warn(`[OXYLABS QUERY] ⚠️ Category mismatch! Slot is "top" but terms suggest "outerwear". Using terms to infer correct slot.`);
+        slot = 'outerwear';
+      }
+    }
+    
+    // Determine gender prefix (default to 'women' if not specified)
+    const genderPrefix = query.gender === 'male' ? 'men' : 'women';
+    
+    // CRITICAL FIX: If query.terms doesn't match the expected slot-specific terms,
+    // use the category to build the correct query instead
+    // This handles cases where query.terms was mutated or overridden
+    const expectedTerms = this.getExpectedTermsForSlot(slot, genderPrefix);
+    const termsMatchSlot = query.terms && (
+      query.terms.toLowerCase().includes(slot) ||
+      expectedTerms.some(term => query.terms.toLowerCase().includes(term))
+    );
 
-      const categoryTerm = categoryMap[slot] || slot;
+    // FIXED: Always include search terms first (they provide important context)
+    // The search terms may contain specific descriptors like color, style, etc.
+    // BUT: If terms don't match the slot, use category-specific terms instead
+    if (query.terms && query.terms.trim() && termsMatchSlot) {
+      parts.push(query.terms);
+    } else if (slot) {
+      // Terms don't match slot - use category-specific terms
+      this.logger.warn(`[OXYLABS QUERY] ⚠️ Terms "${query.terms}" don't match slot "${slot}", using category-specific terms`);
+      const categoryMap: Record<string, string> = {
+        'top': `${genderPrefix} tops shirts blouses tees`,
+        'bottom': `${genderPrefix} pants jeans trousers skirts`,
+        'shoes': `${genderPrefix} shoes sneakers boots heels`,
+        'dress': `${genderPrefix} dresses`,
+        'outerwear': `${genderPrefix} jackets coats blazers`,
+        'accessories': `${genderPrefix} bags purses handbags`,
+      };
+      const categoryTerm = categoryMap[slot] || `${genderPrefix} ${slot}`;
       parts.push(categoryTerm);
     }
+    
+    // Then add category-specific terms to reinforce the category (if not already added)
+    if (slot && parts.length === 0) {
+      // Use EXACT category terms with correct gender
+      const categoryMap: Record<string, string> = {
+        'top': `${genderPrefix} tops shirts blouses tees`,
+        'bottom': `${genderPrefix} pants jeans trousers skirts`,
+        'shoes': `${genderPrefix} shoes sneakers boots heels`,
+        'dress': `${genderPrefix} dresses`,
+        'outerwear': `${genderPrefix} jackets coats blazers`,
+        'accessories': `${genderPrefix} bags purses handbags`,
+      };
 
-    // Add gender ONLY if not already in itemType
-    if (query.gender && !(query.category || query.itemType)) {
+      const categoryTerm = categoryMap[slot] || `${genderPrefix} ${slot}`;
+      parts.push(categoryTerm);
+    } else if (slot && parts.length > 0) {
+      // Add category term if it's not already in the search terms
+      // This prevents duplication (e.g., if search terms already say "women pants")
+      const categoryMap: Record<string, string> = {
+        'top': `${genderPrefix} tops shirts blouses tees`,
+        'bottom': `${genderPrefix} pants jeans trousers skirts`,
+        'shoes': `${genderPrefix} shoes sneakers boots heels`,
+        'dress': `${genderPrefix} dresses`,
+        'outerwear': `${genderPrefix} jackets coats blazers`,
+        'accessories': `${genderPrefix} bags purses handbags`,
+      };
+      const categoryTerm = categoryMap[slot] || `${genderPrefix} ${slot}`;
+      if (!query.terms?.toLowerCase().includes(slot)) {
+        parts.push(categoryTerm);
+      }
+    }
+
+    // Add gender modifier only if not already included in terms or category
+    if (query.gender && !parts.some(p => p.toLowerCase().includes(genderPrefix))) {
       parts.push(`${query.gender}'s`);
     }
 
-    // Add search terms ONLY if they're not redundant
-    if (query.terms && !(query.category || query.itemType)) {
-      parts.push(query.terms);
-    }
-
     const queryString = parts.join(' ');
-    this.logger.log(`[OXYLABS QUERY] Built query: "${queryString}" | ItemType: "${query.itemType}"`);
+    this.logger.log(`[OXYLABS QUERY] Built query: "${queryString}" | Gender: "${genderPrefix}" | Category: "${slot}" | Terms: "${query.terms}"`);
     return queryString;
+  }
+
+  /**
+   * Get expected terms for a slot to validate query.terms
+   */
+  private getExpectedTermsForSlot(slot: string, genderPrefix: string): string[] {
+    const categoryMap: Record<string, string[]> = {
+      'top': ['shirt', 'blouse', 'top', 'tee'],
+      'bottom': ['pants', 'jeans', 'trousers', 'skirt'],
+      'shoes': ['shoes', 'sneakers', 'boots', 'heels'],
+      'dress': ['dress', 'gown'],
+      'outerwear': ['jacket', 'coat', 'blazer', 'cardigan'],
+      'accessories': ['bag', 'purse', 'handbag', 'tote'],
+    };
+    return categoryMap[slot.toLowerCase()] || [];
   }
 
 
@@ -354,7 +442,7 @@ export class QueryBuilderService {
       male: 'Men',
       unisex: 'Unisex',
     };
-    return map[gender] || 'Women';
+    return map[gender] || 'unisex';
   }
 
   /**

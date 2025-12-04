@@ -106,16 +106,54 @@ export class OxylabsService extends BaseSearchSource implements ISearchSource {
     const startTime = Date.now();
 
     try {
-      // Build Oxylabs-specific query
-      const searchQuery = this.queryBuilder.buildOxylabsQuery(query);
+      // CRITICAL: Log what we received IMMEDIATELY
+      this.logger.log(
+        `[OXYLABS] Received query at entry:`,
+        JSON.stringify({
+          terms: query.terms,
+          category: query.category,
+          itemType: query.itemType,
+        })
+      );
+
+      // CRITICAL: Create query copy BEFORE calling QueryBuilder
+      // DO NOT pass original query to QueryBuilder - it might mutate it
+      const immutableQuery: SearchQuery = {
+        terms: String(query.terms || ''),
+        category: String(query.category || ''),
+        itemType: String(query.itemType || ''),
+        gender: query.gender,
+        occasion: query.occasion,
+        style: query.style,
+        limit: query.limit,
+        offset: query.offset,
+        minPrice: query.minPrice,
+        maxPrice: query.maxPrice,
+      };
+
+      // Freeze to detect mutations
+      Object.freeze(immutableQuery);
+
+      // Build query string from the frozen copy
+      const searchQuery = this.queryBuilder.buildOxylabsQuery(immutableQuery);
+
+      this.logger.log(
+        `[OXYLABS] After QueryBuilder:`,
+        JSON.stringify({
+          terms: immutableQuery.terms,
+          category: immutableQuery.category,
+          itemType: immutableQuery.itemType,
+          searchQuery: searchQuery,
+        })
+      );
 
       // Execute with rate limiting
       const response = await this.limiter.schedule(() =>
-        this.executeSearch(searchQuery, query),
+        this.executeSearch(searchQuery, immutableQuery),
       );
 
-      // Parse and normalize results
-      const products = this.parseResults(response.data, query);
+      // Parse results
+      const products = this.parseResults(response.data, immutableQuery);
 
       // Track success
       const latency = Date.now() - startTime;
@@ -207,15 +245,21 @@ export class OxylabsService extends BaseSearchSource implements ISearchSource {
 
     // Add Google Shopping category filtering for better slot matching
     // This forces Google Shopping to only return products from the specified category
-    if (query.category) {
-      const categoryId = this.getGoogleShoppingCategoryId(query.category);
+    // CRITICAL: Use category or itemType to ensure correct category filtering
+    const categoryForFilter = query.category || query.itemType;
+    if (categoryForFilter) {
+      const categoryId = this.getGoogleShoppingCategoryId(categoryForFilter);
       if (categoryId) {
         payload.context.push({
           key: 'tbs',
           value: `cat:${categoryId}`,
         });
-        this.logger.log(`[OXYLABS] Added category filter: ${query.category} (ID: ${categoryId})`);
+        this.logger.log(`[OXYLABS] Added category filter: ${categoryForFilter} (ID: ${categoryId})`);
+      } else {
+        this.logger.warn(`[OXYLABS] No category ID found for: ${categoryForFilter}`);
       }
+    } else {
+      this.logger.warn(`[OXYLABS] No category or itemType specified in query - results may be mixed`);
     }
 
     this.logger.log(`[OXYLABS REQUEST] Sending Google Shopping search:`, JSON.stringify({
@@ -249,9 +293,12 @@ export class OxylabsService extends BaseSearchSource implements ISearchSource {
     const organicResults = data.results[0].content.results.organic;
     const products: Product[] = [];
 
+    // Get category from query (used to assign category to products)
+    const queryCategory = query.category || query.itemType;
+
     for (const item of organicResults) {
       try {
-        const product = this.normalizeOxylabsProduct(item);
+        const product = this.normalizeOxylabsProduct(item, queryCategory);
 
         // Validate product has a valid URL before adding
         if (!this.isValidProductUrl(product.productUrl)) {
@@ -281,7 +328,7 @@ export class OxylabsService extends BaseSearchSource implements ISearchSource {
   /**
    * Normalize Oxylabs product to our Product interface
    */
-  private normalizeOxylabsProduct(item: any): Product {
+  private normalizeOxylabsProduct(item: any, category?: string): Product {
     // Extract price from various possible formats
     const price = this.extractPrice(item.price || item.price_str);
 
@@ -308,6 +355,7 @@ export class OxylabsService extends BaseSearchSource implements ISearchSource {
         rating: item.rating,
         reviewCount: item.reviews_count || item.reviews,
         inStock: true, // Assume in stock if shown in results
+        category, // CRITICAL: Set category from query to ensure correct categorization
       },
       SearchSource.OXYLABS,
     );

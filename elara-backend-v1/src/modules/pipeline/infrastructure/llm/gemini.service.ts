@@ -7,7 +7,7 @@ export interface OutfitRecommendation {
   name: string;
   style: string;
   items: Array<{
-    slot: string;
+    slot: string;// need to do something about this 
     description: string;  // Product description instead of ID
     selectionReason: string;
   }>;
@@ -82,8 +82,8 @@ export class GeminiService {
     filters: any,
   ): Promise<OutfitRecommendation[]> {
     const startTime = Date.now();
-    const prompt = this.buildOutfitPrompt(userQuery, userContext, slotProducts, filters);
-
+    const prompt = this.buildOutfitPrompt(userQuery, userContext, slotProducts, filters);//!happy build the prompt for the input prompt that will be used to geenrate 3 outfit 
+// ! check if the response is comming in json or not 
     // Log available products for debugging
     this.logger.debug(`Generating outfits for query: "${userQuery}"`);
     this.logger.debug(`Available slots: ${Array.from(slotProducts.keys()).join(', ')} `);
@@ -247,12 +247,11 @@ Create exactly 3 distinct outfit combinations. For each outfit:
 
 0. CREATIVITY INSTRUCTION: ${this.getRandomCreativityInstruction()}
 1. SELECT exactly ONE product from each slot
-2. STRICTLY RESPECT THE SLOT ASSIGNMENT - do NOT use a 'top' product for the 'bottom' slot
-3. ENSURE excellent color harmony (complementary, monochromatic, analogous, or neutral schemes)
-4. MATCH the user's style preferences and lifestyle
-5. STAY within budget (calculate total price)
-6. EXPLAIN how new items work with existing wardrobe pieces
-7. VALIDATE that the outfit suits the requested occasion
+2. ENSURE excellent color harmony (complementary, monochromatic, analogous, or neutral schemes)
+3. MATCH the user's style preferences and lifestyle
+4. STAY within budget (calculate total price)
+5. EXPLAIN how new items work with existing wardrobe pieces
+6. VALIDATE that the outfit suits the requested occasion
 
 CRITICAL REQUIREMENTS:
 ✓ Don't mix inappropriate formality levels (e.g., formal blazer with gym shorts)
